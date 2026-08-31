@@ -1,10 +1,17 @@
 # Search Flow
 
-Product search over **1,000,000 rows**: typo tolerant, ranked, and fast. Built with Laravel and OpenSearch.
+Typo tolerant, ranked product search over **1,000,000 rows**, built with Laravel and OpenSearch.
 
-MySQL stays the source of truth. OpenSearch holds a copy of the products built for searching, and a queue keeps that copy up to date.
+MySQL stays the source of truth. OpenSearch holds a derived read model shaped for search, and a queue keeps it current.
 
-> **New to OpenSearch?** It is a search engine you run next to your database. You copy your data into it, and it answers "which products best match the words this customer typed?" far better than SQL can. It is the open source fork of Elasticsearch, so anything you read about Elasticsearch applies here too.
+**Results**
+
+* Search serves entirely from the index: **zero database queries**, asserted by a test
+* Admin list on 1M rows: **590ms to roughly 2ms**, by taking `COUNT(*)` off the request path
+* Full index rebuild: **1M documents in 48 seconds**
+* **78 tests** covering the read path, the write path and the failure modes
+
+**Stack:** Laravel 13, PHP 8.3, MySQL 8, Redis, OpenSearch 2.15, Pest.
 
 ## 1. The problem
 
@@ -24,29 +31,29 @@ It returns **zero rows**, after reading **every row in the table**. Three separa
 
 **3. It is expensive.** Every search reads all million rows, using the same database CPU and connections that every other query in the app needs. Search traffic is spiky, so a busy search moment slows down everything else.
 
-Adding an index does not help. A B-tree index can only jump to a known prefix, so it cannot serve `%term%` where the match may start anywhere in the middle. And no SQL index gives you relevance scoring at all.
+Adding an index does not help. A B-tree index can only jump to a known prefix, so it cannot serve `%term%`, where the match may begin anywhere in the value. And no SQL index provides relevance scoring at all.
 
 ## 2. Design decisions
 
-Searching and storing data are two different jobs, so they get two different stores.
+Storing data and searching it are different workloads, so they get different stores.
 
 * **MySQL** keeps the truth: orders, stock, prices, anything that must be correct.
-* **OpenSearch** keeps a *copy* shaped for search.
+* **OpenSearch** keeps a copy shaped for search.
 
-The copy is shaped differently on purpose. MySQL stores rows and looks them up by id. OpenSearch stores an **inverted index**: a list that goes from each word back to the products containing it, the same way the index at the back of a book goes from a word to page numbers. That is what makes "find every product mentioning coffee, best match first" fast instead of a full scan.
+The two are shaped differently on purpose. MySQL stores rows and retrieves them by id. OpenSearch stores an inverted index, mapping each term back to the documents that contain it and scoring those documents by how well they match. That is the difference between a full scan and a ranked lookup.
 
 Which raises the real question: **how does the copy stay correct?**
 
 ### Not during the request
 
-The tempting version writes to OpenSearch right after saving:
+The tempting version writes to OpenSearch immediately after saving:
 
 ```php
 $product->save();
 $openSearch->index($product);   // (wrong)
 ```
 
-Two problems. A slow cluster now makes every product save slow. And if OpenSearch is down, the request fails *after* MySQL already committed, so the row exists but the response says it does not.
+Two problems. A slow cluster now makes every product save slow. And if OpenSearch is down, the request fails *after* MySQL has already committed, so the row exists but the response says it does not.
 
 ### Announce, then catch up
 
@@ -56,22 +63,22 @@ Instead the write announces what happened and moves on:
 save to MySQL  ->  fire an event  ->  queue a job  ->  job writes to OpenSearch
 ```
 
-The request returns as soon as MySQL commits. A **queue worker**, a separate `php artisan queue:work` process running in the background, picks the job up a moment later and does the indexing.
+The request returns as soon as MySQL commits. A queue worker performs the indexing moments later.
 
 ### Jobs carry an id, not the data
 
-This is the one idea the whole design rests on.
+This is the decision the rest of the design depends on.
 
 ```php
 IndexProductJob::dispatch($product->id);   // (correct)
 IndexProductJob::dispatch($product);       // (wrong)
 ```
 
-A job carrying the product data is carrying a snapshot taken when the event fired. By the time the job runs, that snapshot may already be out of date.
+A job carrying product data is carrying a snapshot taken when the event fired. By the time the job runs, that snapshot may already be out of date.
 
 Carrying only the id means the job asks a fresh question when it runs: *what should the index say about product 42 right now?* It reads the answer from MySQL.
 
-That gives three things for free:
+That yields three properties for free:
 
 | | Why |
 |---|---|
@@ -79,9 +86,9 @@ That gives three things for free:
 | **Safe to retry** | Running twice writes the same current state twice |
 | **Safe to run out of order** | A late job writes today's data, not yesterday's |
 
-### What we give up
+### The trade
 
-The index is **eventually consistent**: the two stores agree, but not at the same instant. A new product becomes searchable a second or two after it is saved, rather than immediately. For search, that is fine.
+The index is eventually consistent. A new product becomes searchable a second or two after it is saved, rather than immediately. For search, that is an acceptable trade.
 
 It is also why the product detail endpoint reads MySQL directly. When someone opens one specific product, they get the real row.
 
@@ -132,31 +139,31 @@ There are two services for OpenSearch because they answer different questions. `
 
 ## 5. Ranking
 
-Browsing with no search term is simply alphabetical. Ranking starts once there is a term:
+With no search term, browsing is alphabetical. Ranking applies once a term is present:
 
 ```
-ORDER BY sponsored DESC, _score DESC
+sort: sponsored DESC, _score DESC
 
 _score = text relevance x log(2 + 0.5 x search_hits)
 ```
 
-`_score` is OpenSearch's own relevance number for a result: higher means the document matched the query better.
+So the top of a result page is **sponsored products first, then the highest scoring products**, where that score combines how well the text matched with how often the product has been viewed. Popularity is a factor inside the score, not a sort key of its own.
 
-**Sponsored products are sorted to the top, not given a score bonus.** A bonus can be beaten by a very popular normal product, so the placement you sold is not guaranteed. Sorting guarantees it. And because the sort runs after matching, an unrelated ad still never appears for a search it does not match.
+**Sponsored placement is a sort key, not a score bonus.** A bonus can be beaten by a very popular ordinary product, so the placement you sold is not guaranteed. Sorting guarantees it. And because the sort runs after matching, an unrelated ad still never appears for a search it does not match.
 
-**Text relevance** comes from a `multi_match` over `name^5, description^2, category^1`. The `^` is a weight, so a match in the name counts five times a match in the category. `fuzziness: AUTO` lets a word match when it is a character or two off, which is what makes `ipone` find `iphone`.
+**Text relevance** comes from a `multi_match` over `name^5, description^2, category^1`, so a match in the name weighs five times a match in the category. `fuzziness: AUTO` is what makes `ipone` find `iphone`.
 
-**Popularity** (`search_hits`) is multiplied into the score. It is log damped, meaning growth slows as the number climbs, so one viral product cannot bury a better match.
+**Popularity** (`search_hits`) multiplies into the score, log damped so one viral product cannot bury a better match.
 
-The modifier is `log2p` rather than `log1p` for a specific reason: `log1p(0)` is `0`, and multiplying by zero would push every never viewed product to the bottom in one flat tie.
+The modifier is `log2p` rather than `log1p` for a specific reason: `log1p(0)` is `0`, and multiplying by zero would collapse every never viewed product into a single tie at the bottom.
 
 ### Deep pages stop at 10,000
 
 OpenSearch refuses `from + size` beyond `max_result_window` (10,000 by default). It returns an error, not an empty page.
 
-So `SearchService` clamps the request and caps the reported total, which means the paginator never advertises a page that would fail. Ask for page 500 and you get an empty page instead of a 500.
+`SearchService` clamps the request and caps the reported total, so the paginator never advertises a page that would fail. Ask for page 500 and you get an empty page instead of a 500.
 
-Nobody paginates to result 10,000 anyway. If they did, the answer is a cursor (`search_after`), not a bigger window.
+Paginating to result 10,000 is not a real access pattern. If it were, the answer is a cursor (`search_after`), not a larger window.
 
 ## 6. Keeping the index in sync
 
@@ -172,23 +179,23 @@ Incremental indexing does the day to day work. The full rebuild is the safety ne
 Schedule::command('search:index')->dailyAt('02:00');
 ```
 
-It walks the whole products table and rewrites every document, so anything a lost or failed job left stale is repaired by morning. It takes about a minute for 1M rows, and it is hidden from `artisan list` because it is not meant to be a routine manual command.
+It walks the whole products table and rewrites every document, so anything a lost or failed job left stale is repaired by morning. It takes about a minute for 1M rows, and it is hidden from `artisan list` because it is not a routine manual command.
 
-There are only two reasons to run it yourself:
+There are two reasons to run it yourself:
 
-* **A fresh cluster.** The rebuild is the only thing that *creates* the index with its analyzer and mappings, so a brand new cluster needs one run before search works at all.
-* **A mapping change.** The mapping is the schema of the search index: which fields exist and how each one is treated. Add `--fresh` to drop and recreate the index with the new mapping.
+* **A fresh cluster.** The rebuild is the only thing that *creates* the index with its analyzer and mappings, so a new cluster needs one run before search works at all.
+* **A mapping change.** Add `--fresh` to drop and recreate the index with the new mapping.
 
 The nightly run does not use `--fresh`. Updating documents by id keeps search working throughout the rebuild, while dropping would leave the catalogue empty for a minute every night.
 
 > **One known limit.** The rebuild only writes rows that exist, so it never removes *orphans*: a document whose row was deleted while its removal job was lost. Only `--fresh` clears those.
 
-### When things go wrong
+### Failure modes
 
 * **A search outage is not a write outage.** If OpenSearch is down, CRUD still succeeds. The job retries 5 times with backoff `[10, 30, 60, 120, 300]s`, then lands in `failed_jobs`. Replay it with `php artisan queue:retry`.
 * **A slow attempt never runs twice.** Job `timeout` is 30s, below the queue's `retry_after` of 90s, so the queue never hands the job to a second worker while the first is still on it.
 * **The one step that cannot be repeated is guarded.** `SyncSearchHitsJob` increments a counter, and a retry would count it twice, so the increment is claimed once per job uuid with an atomic `Cache::add`. Everything else is safe to repeat because it rewrites current state.
-* **Search fails loudly.** An unreachable cluster returns `503`, a bad query returns `500`. It never quietly falls back to MySQL, which would bring back the exact load this design exists to avoid.
+* **Search fails loudly.** An unreachable cluster returns `503`, a bad query returns `500`. It never quietly falls back to MySQL, which would reintroduce the exact load this design exists to avoid.
 
 ## 7. The API
 
@@ -204,7 +211,7 @@ The nightly run does not use `--fresh`. Updating documents by id keeps search wo
 
 ### Admin
 
-First log in, then send the token back as `Authorization: Bearer <token>` on every admin request:
+Authenticate, then send the token as `Authorization: Bearer <token>` on every admin request:
 
 ```bash
 curl -X POST http://localhost:8000/api/admin/auth/login \
@@ -235,7 +242,7 @@ Product::query()->latest('id')->paginate(
 
 `ProductService::cachedCount()` caches the number, and `ProductObserver` drops that cache when a product is created or deleted. An update cannot change the row count, so it is left alone. The endpoint went to **about 2ms and one query**.
 
-A TTL backs it up, because the seeder writes rows with `insertOrIgnore`, a query builder call that fires no model events for the observer to hear. That is also why `MillionProductSeeder` clears the cached count itself when it finishes.
+A TTL backs it up, because the seeder writes rows with `insertOrIgnore`, a query builder call that fires no model events for the observer to hear. That is also why `MillionProductSeeder` clears the cached count when it finishes.
 
 Caching a count is safe here because a stale value only affects `last_page`, never the rows themselves.
 
@@ -253,7 +260,7 @@ They need a schema, created once:
 CREATE DATABASE search_flow_test;
 ```
 
-MySQL rather than SQLite, because `pdo_sqlite` is not enabled in this PHP build and testing on the same engine as production avoids surprises. Cache and queue use the array and sync drivers, so no Redis is needed.
+MySQL rather than SQLite, because `pdo_sqlite` is not enabled in this PHP build, and testing on the same engine as production avoids dialect surprises. Cache and queue use the array and sync drivers, so no Redis is required.
 
 Nothing talks to a real cluster. `Tests\Support\FakeOpenSearch` stands in for `OpenSearchService`, recording what was written and replaying a canned response.
 
@@ -270,7 +277,7 @@ The design claims are asserted, not just described: a search request issues **no
 
 ## 9. Running it
 
-You need PHP 8.3+, Composer, MySQL, Redis and Docker. Docker runs OpenSearch. MySQL, Redis and PHP run on the host.
+Requires PHP 8.3+, Composer, MySQL, Redis and Docker. Docker runs OpenSearch. MySQL, Redis and PHP run on the host.
 
 ```bash
 # 1. the search engine
@@ -297,6 +304,8 @@ php artisan serve
 curl "http://localhost:8000/api/products?search=ipone"
 ```
 
+Steps 3 and 4 take a few minutes between them: they write and then index a million rows.
+
 **The queue worker is not optional.** Without it, writes succeed and search silently goes stale.
 
 The nightly rebuild needs something to drive the scheduler. Run `php artisan schedule:work` in a third terminal locally, or in production give cron one entry:
@@ -306,7 +315,7 @@ The nightly rebuild needs something to drive the scheduler. Run `php artisan sch
 ```
 
 * OpenSearch: <http://localhost:9200> and Dashboards: <http://localhost:5601>
-* `.env.example` sets `REDIS_CLIENT=predis`, where Laravel's own default is `phpredis`. Predis is a pure PHP client that arrives with `composer install`, while phpredis is a C extension you have to enable in `php.ini` first. Predis means a fresh clone runs without compiling anything. If your PHP does have the extension, `REDIS_CLIENT=phpredis` is faster and needs no code change.
+* `.env.example` sets `REDIS_CLIENT=predis`. Laravel defaults to `phpredis`, a C extension that has to be enabled in `php.ini`, while predis arrives with `composer install`, so a fresh clone runs unmodified. Where the extension is available, `REDIS_CLIENT=phpredis` is faster and needs no code change.
 * The compose cluster sets `DISABLE_SECURITY_PLUGIN=true`, so local traffic is plain HTTP. **Dev only.** A real deployment needs TLS and auth, which is what `OPENSEARCH_USERNAME` and `OPENSEARCH_SSL_VERIFY` are for.
 * `docker-compose.yml` also defines `mysql`, `redis` and an `app` service for a machine with nothing installed. `app` sits behind a profile: `docker compose --profile full up`. MySQL publishes 3307 so it does not clash with a local 3306.
 
@@ -320,8 +329,8 @@ All in [`config/opensearch.php`](config/opensearch.php), all overridable from `.
 | `OPENSEARCH_REQUEST_TIMEOUT` | `2.0` | per request timeout, fail fast |
 | `OPENSEARCH_RETRIES` | `2` | transport retries for network blips |
 | `OPENSEARCH_BULK_SIZE` | `10000` | documents per bulk request during a rebuild |
-| `OPENSEARCH_PRODUCTS_SHARDS` | `1` | how many pieces the index is split into, plenty for 1M documents on one node |
-| `OPENSEARCH_PRODUCTS_REPLICAS` | `0` | copies kept for redundancy: `0` on a dev box, `1` or more in production |
+| `OPENSEARCH_PRODUCTS_SHARDS` | `1` | index shards, enough for 1M documents on one node |
+| `OPENSEARCH_PRODUCTS_REPLICAS` | `0` | replica copies: `0` on a dev box, `1` or more in production |
 
 Page sizes live in [`config/pagination.php`](config/pagination.php).
 
